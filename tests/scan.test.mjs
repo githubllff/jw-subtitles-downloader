@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
 const compiled = await build({ entryPoints: ['catalog.ts'], bundle: true, format: 'esm', platform: 'node', write: false });
 const { scanCatalog, existingVideoId, validVtt } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
@@ -40,7 +41,7 @@ test('walks nested categories and pages, handles cycles and repeated videos, and
   assert.deepEqual(saved, ['pub-test_2_VIDEO', 'pub-test_4_VIDEO']);
   assert.equal(calls.length, 4);
   assert.equal(downloads.length, 2);
-  assert.deepEqual(summary, { categories: 3, discovered: 4, existing: 1, downloaded: 2, noSubtitles: 1, failures: [], cancelled: false });
+  assert.deepEqual(summary, { categories: 3, discovered: 4, existing: 1, downloaded: 2, noSubtitles: 1, excludedAudioDescriptions: 0, failures: [], cancelled: false });
 });
 
 test('fetches missing metadata and passes the selected language and primary category', async () => {
@@ -94,7 +95,7 @@ function harness(request) {
     Plugin: class { addCommand(command) { commands.push(command); } addSettingTab() {} addStatusBarItem() { return { setText() {} }; } async loadData() { return {}; } },
     PluginSettingTab: class {}, Notice, TFile: File, Platform: { isMobile: false },
     normalizePath: path => path.replaceAll('\\', '/').replace(/\/{2,}/g, '/'),
-    parseYaml: text => Object.fromEntries(text.split('\n').filter(Boolean).map(line => { const [key, ...rest] = line.split(':'); return [key, rest.join(':').trim().replace(/^"|"$/g, '')]; })),
+    parseYaml,
     requestUrl: async ({ url }) => { calls.push({ url, time: clock }); return request(url, plugin, calls); },
   };
   const module = { exports: {} };
@@ -106,7 +107,8 @@ function harness(request) {
   );
   const plugin = new module.exports.default();
   plugin.app = { vault: {
-    getMarkdownFiles: () => [...files.values()],
+    getMarkdownFiles: () => [...files.values()].filter(file => file.path.endsWith('.md')),
+    getAllLoadedFiles: () => [...files.values(), ...[...folders].map(path => ({ path }))],
     read: async file => file.content,
     getAbstractFileByPath: path => files.get(path) || (folders.has(path) ? { path } : null),
     createFolder: async path => { folders.add(path); },
@@ -114,17 +116,31 @@ function harness(request) {
     modify: async () => assert.fail('missing-content scan must never modify existing notes'),
     append: async (file, content) => { assert.match(file.path, /JW Subtitle Download Log\.md$/); file.content += content; },
   } };
+  plugin.app.fileManager = {
+    renameFile: async (file, to) => {
+      assert.ok(!files.has(to));
+      const from = file.path;
+      files.delete(from); file.path = to; file.name = to.split('/').at(-1); file.basename = file.name.slice(0, -3); files.set(to, file);
+      // Stand-in for Obsidian's link maintenance; the plugin must use this API.
+      for (const other of files.values()) if (other.path.endsWith('.md')) other.content = other.content.replaceAll('[[' + from.slice(0, -3) + ']]', '[[' + to.slice(0, -3) + ']]');
+    },
+    processFrontMatter: async (file, callback) => {
+      const match = file.content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+      const metadata = parseYaml(match[1]); callback(metadata);
+      file.content = '---\n' + stringifyYaml(metadata) + '---\n' + file.content.slice(match[0].length);
+    },
+  };
   plugin.settings = { rootFolder: 'JW Subtitles', language: 'E', requestDelayMs: 750, outputMode: 'both', mobileOptimized: true };
   return { plugin, files, calls, messages, commands, add: (path, content) => files.set(path, new File(path, content)) };
 }
 const response = json => ({ status: 200, headers: {}, json, text: vtt });
 
-test('plugin preserves a renamed legacy note, writes language metadata, and reruns without downloading again', async () => {
+test('plugin preserves a renamed legacy note inside the subtitle folder and reruns without downloading again', async () => {
   const h = harness(async url => response(url.includes('/categories/') ? page('VideoOnDemand', [media(1), media(2)]) : {}));
   const original = '---\njwVideoId: pub-test_1_VIDEO\n---\n## Transcript\nSaved transcript.\n## My notes\nKeep this.';
-  h.add('Moved/My renamed note.md', original);
+  h.add('JW Subtitles/Moved/My renamed note.md', original);
   await h.plugin.startMissingScan();
-  assert.equal(h.files.get('Moved/My renamed note.md').content, original);
+  assert.equal(h.files.get('JW Subtitles/Moved/My renamed note.md').content, original);
   const downloaded = [...h.files.values()].find(file => file.content.includes('jwVideoId: pub-test_2_VIDEO'));
   assert.ok(downloaded);
   assert.match(downloaded.content, /jwLanguage: "E"/);
@@ -133,7 +149,7 @@ test('plugin preserves a renamed legacy note, writes language metadata, and reru
   assert.ok(h.calls[1].time - h.calls[0].time >= 750);
   const log = h.files.get('JW Subtitles/JW Subtitle Download Log.md');
   assert.ok(log);
-  assert.match(log.content, /\[Video 2\]\(<Other\/2027\/Video%202%20-%20test_2%20-%20E.md>\)/);
+  assert.match(log.content, /\[Video 2\]\(<Uncategorized\/2027\/Video%202%20-%20test_2%20-%20E.md>\)/);
   assert.match(log.content, /— E — `pub-test_2_VIDEO`/);
   assert.doesNotMatch(log.content, /pub-test_1_VIDEO/);
   assert.ok([...h.files.values()].some(file => file.name.startsWith('JW Subtitle Scan') && file.content.includes('## Downloaded subtitles') && file.content.includes('pub-test_2_VIDEO')));
@@ -185,11 +201,11 @@ test('plugin retries HTTP 429, honors Retry-After, and reports an existing desti
     if (++requests === 1) return { status: 429, headers: { 'Retry-After': '3' } };
     return response(url.includes('/categories/') ? page('VideoOnDemand', [media(1)]) : {});
   });
-  h.add('JW Subtitles/Other/2027/Video 1 - test_1 - E.md', 'Unrelated content');
+  h.add('JW Subtitles/Uncategorized/2027/Video 1 - test_1 - E.md', 'Unrelated content');
   // The test clock is in 2027; year fallback should use that same clock.
   await h.plugin.startMissingScan();
   assert.ok(h.calls[1].time - h.calls[0].time >= 3000);
-  assert.equal(h.files.get('JW Subtitles/Other/2027/Video 1 - test_1 - E.md').content, 'Unrelated content');
+  assert.equal(h.files.get('JW Subtitles/Uncategorized/2027/Video 1 - test_1 - E.md').content, 'Unrelated content');
   assert.ok(h.messages.some(message => message.includes('1 errors')));
   assert.ok([...h.files.values()].some(file => file.content.includes('Destination already exists')));
 });
@@ -206,4 +222,71 @@ test('plugin blocks overlapping scans and cancellation prevents further writes',
   await first;
   assert.equal([...h.files.values()].filter(file => file.content.includes('jwVideoId:')).length, 0);
   assert.ok(h.messages.some(message => message.includes('cancelled')));
+});
+
+function hierarchyResponse(url) {
+  const key = new URL(url).pathname.split('/').at(-1);
+  if (!url.includes('/categories/')) return response({});
+  const category = key === 'VideoOnDemand' ? { key, name: 'Videos', subcategories: [{ key: 'Events', name: 'Programs and Events' }] } :
+    key === 'Events' ? { key, name: 'Programs and Events', parentCategory: { key: 'VideoOnDemand' }, subcategories: [{ key: 'Gilead', name: 'Gilead Graduations' }] } :
+    { key, name: 'Gilead Graduations', parentCategory: { key: 'Events' }, media: [media(1, { primaryCategory: 'Gilead', firstPublished: '2024-01-01T12:00:00Z' })] };
+  return response({ category });
+}
+
+test('scan never reads notes outside JW Subtitles, even if they contain the same video ID', async () => {
+  const h = harness(async url => hierarchyResponse(url));
+  h.add('Unrelated/Note.md', '---\njwVideoId: pub-test_1_VIDEO\n---\n## Transcript\nOutside');
+  const read = h.plugin.app.vault.read;
+  h.plugin.app.vault.read = async file => { assert.ok(file.path.startsWith('JW Subtitles/')); return read(file); };
+  await h.plugin.startMissingScan();
+  assert.ok(h.files.has('JW Subtitles/Programs and Events/Gilead Graduations/2024/Video 1 - test_1 - E.md'));
+  assert.equal(h.files.get('Unrelated/Note.md').content, '---\njwVideoId: pub-test_1_VIDEO\n---\n## Transcript\nOutside');
+});
+
+test('preview does not move notes; apply uses file manager, preserves body/properties, and backs up original notes', async () => {
+  const h = harness(async url => hierarchyResponse(url));
+  const original = '---\njwVideoId: pub-test_1_VIDEO\nyear: 2020\ncustom: keep me\n---\n## Transcript\nMy transcript.\n## My notes\nKeep these too.\n';
+  const from = 'JW Subtitles/Other/My renamed note.md';
+  const to = 'JW Subtitles/Programs and Events/Gilead Graduations/2020/My renamed note.md';
+  h.add(from, original);
+  h.add('Unrelated/Reference.md', '[[' + from.slice(0, -3) + ']]');
+  const read = h.plugin.app.vault.read;
+  h.plugin.app.vault.read = async file => { assert.ok(file.path.startsWith('JW Subtitles/')); return read(file); };
+  await h.plugin.reorganizeExistingNotes();
+  assert.equal(h.files.get(from).content, original);
+  assert.equal(h.files.has(to), false);
+  assert.ok([...h.files.values()].some(file => file.name.startsWith('JW Subtitle Reorganization Preview')));
+  await h.plugin.applyReorganization();
+  assert.equal(h.files.has(from), false);
+  assert.ok(h.files.get(to).content.endsWith('## Transcript\nMy transcript.\n## My notes\nKeep these too.\n'));
+  assert.match(h.files.get(to).content, /custom: keep me/);
+  assert.match(h.files.get(to).content, /jwCategory: Gilead/);
+  assert.equal(h.files.get('Unrelated/Reference.md').content, '[[' + to.slice(0, -3) + ']]');
+  assert.ok([...h.files.values()].some(file => file.path.endsWith('.md.bak') && file.content === original));
+});
+
+test('apply refuses a stale preview and never overwrites a newly occupied destination', async () => {
+  const h = harness(async url => hierarchyResponse(url));
+  const from = 'JW Subtitles/Old.md';
+  const original = '---\njwVideoId: pub-test_1_VIDEO\nyear: 2024\n---\n## Transcript\nOriginal';
+  h.add(from, original);
+  await h.plugin.reorganizeExistingNotes();
+  const to = 'JW Subtitles/Programs and Events/Gilead Graduations/2024/Old.md';
+  h.add(to, 'Do not overwrite');
+  await assert.rejects(() => h.plugin.applyReorganization(), /changed after the preview/);
+  assert.equal(h.files.get(from).content, original);
+  assert.equal(h.files.get(to).content, 'Do not overwrite');
+});
+
+test('backup failure leaves the original note untouched and is reported', async () => {
+  const h = harness(async url => hierarchyResponse(url));
+  const from = 'JW Subtitles/Old.md';
+  const original = '---\njwVideoId: pub-test_1_VIDEO\nyear: 2024\n---\n## Transcript\nOriginal';
+  h.add(from, original);
+  await h.plugin.reorganizeExistingNotes();
+  const create = h.plugin.app.vault.create;
+  h.plugin.app.vault.create = async (path, content) => { if (path.endsWith('.bak')) throw new Error('Backup disk full'); return create(path, content); };
+  await h.plugin.applyReorganization();
+  assert.equal(h.files.get(from).content, original);
+  assert.ok([...h.files.values()].some(file => file.name.startsWith('JW Subtitle Reorganization Result') && file.content.includes('Backup disk full')));
 });

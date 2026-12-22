@@ -6,9 +6,9 @@ An Obsidian plugin that downloads JW.ORG video subtitles and creates notes organ
 
 1. Choose your subtitle **Language code** and **Root folder** in plugin settings (English is `E`).
 2. Run **Scan JW.ORG and download missing subtitles** from the command palette, or select **Scan JW.ORG** in settings.
-3. The plugin checks existing notes throughout your vault, then follows all categories and pages in JW.ORG's video catalog for that language. It downloads missing subtitles without requiring a source list.
+3. The plugin checks existing notes **only inside the configured JW Subtitles root folder and its subfolders**, then follows all categories and pages in JW.ORG's video catalog for that language. It downloads missing subtitles without requiring a source list. Notes elsewhere in the vault are not inspected or counted as existing downloads.
 
-Existing transcripts are identified by `jwVideoId` in their YAML properties, so renamed or moved notes are recognized. A note must also contain a nonempty `## Transcript` section or valid VTT under `## Subtitles`; an empty placeholder does not count as a saved transcript. Keep these properties and headings when editing downloaded notes.
+Existing transcripts are identified by `jwVideoId` in their YAML properties, so renamed notes or notes moved within the subtitle folder are recognized. A note must also contain a nonempty `## Transcript` section or valid VTT under `## Subtitles`; an empty placeholder does not count as a saved transcript. Keep these properties and headings when editing downloaded notes.
 
 New notes include a `jwLanguage` property. **Older notes without that property are assumed to use the selected language.** If your vault mixes languages, add `jwLanguage: E` (or the appropriate JW language code) to those older notes before scanning another language. New scan downloads have the language code in their filename so multiple languages can coexist.
 
@@ -20,17 +20,41 @@ Use **Cancel JW subtitle sync** to stop. An in-flight request may need to finish
 
 A timestamped **JW Subtitle Scan** report in the root folder lists counts and errors, including incomplete category scans. Progress appears in a notice and the desktop status bar. Only one sync, scan, or recategorization can run at a time.
 
-Coverage is all videos reachable through the public `VideoOnDemand` catalog in the selected language that expose downloadable subtitles. This does not discover unlisted videos or generate subtitles where none are provided. There is no background schedule; start each scan manually. Videos outside the plugin's named categories are saved under **Other**.
+Coverage is all videos reachable through the public `VideoOnDemand` catalog in the selected language that expose downloadable subtitles. This does not discover unlisted videos or generate subtitles where none are provided. There is no background schedule; start each scan manually.
+
+## Category folders and audio descriptions
+
+Main categories and subcategories are folders matching JW.ORG's live catalog, followed by a year folder. Examples:
+
+```text
+JW Subtitles/JW Broadcasting/Monthly Programs/2026/
+JW Subtitles/Programs and Events/Gilead Graduations/2026/
+JW Subtitles/The Bible/Bible Reading and Study/2026/
+JW Subtitles/Audio Descriptions/JW Broadcasting/2026/
+```
+
+The full catalog is read before downloading, so a video's primary category and cross-listings are available even when encountered later. One note is saved per video ID and language. Its `jwCategory` and `jwCategoryPath` properties describe the chosen primary category; `jwCategories` and `jwCategoryKeys` record the other listings too. Category names are sanitized for filenames. An unresolved hierarchy falls back to **Uncategorized** and existing notes are not moved based on guesses.
+
+**Download audio descriptions** in settings is enabled by default. Disable it to skip downloads of audio-described versions. Catalog metadata is still read to identify cross-listings correctly. Existing audio-description transcripts are preserved and can still be reorganized into their separate folder hierarchy.
+
+## Reorganize existing subtitle notes
+
+1. Run **Preview JW subtitle reorganization**. It reads only notes under the configured subtitle folder, reads JW.ORG's current catalog, and saves a report of proposed paths. No transcript is changed.
+2. Review the report, then run **Apply previewed JW subtitle reorganization** in the same Obsidian session. Restarting Obsidian or changing the root folder, language, or relevant note metadata requires a fresh preview.
+
+The plugin preserves filenames, transcript text, personal properties, and existing valid year values. When a year is missing it uses the catalog publication year, or **Unknown year** if unavailable. Duplicate IDs in the same language, occupied destinations, unresolved categories, and unlisted videos are left unchanged and flagged. An incomplete catalog fetch cannot be applied.
+
+Before each change, the original note is copied to `JW Reorganization Backups/<timestamp>/...md.bak`; these backups are not Markdown notes and are ignored by later scans. The plugin uses Obsidian's file manager for moves so links can be updated according to Obsidian's **Automatically update internal links** setting. That link maintenance is performed by Obsidian; the plugin's own note inventory is confined to JW Subtitles. A result report records successes and failures. Cancel stops before the next note; completed changes remain.
 
 ## Download history
 
-Every successfully saved subtitle is appended immediately to **JW Subtitle Download Log.md** in the configured root folder. Each entry includes a UTC timestamp, a link to the transcript note, its language, and its video ID. This covers both catalog scans and URL-list syncs. Skipped and failed downloads do not create entries; refreshing a transcript through URL-list sync records the new save.
+Every successfully saved subtitle is appended immediately to **JW Subtitle Download Log.md** in the configured root folder. Each entry includes a UTC timestamp, a link to the transcript note, its language, and its video ID. This covers both catalog scans and URL-list syncs. Skipped and failed downloads do not create entries.
 
 The log persists across scans and cancellations. Each scan report also lists the transcripts downloaded during that run. If a log write fails, the downloaded note is retained and a warning appears in the scan report and a notice. History starts with version 1.2.0; earlier download times are not reconstructed.
 
 ## Sync a specific URL list
 
-Create `JW Subtitle Sources.md`, add JW.ORG video URLs, and run **Sync JW subtitles**. This original command continues to refresh notes at their generated paths; use the new missing-subtitles scan when you want to preserve existing transcripts.
+Create `JW Subtitle Sources.md` at the vault root, add JW.ORG video URLs, and run **Sync JW subtitles**. This command reads that specific source file and uses the same catalog hierarchy, audio-description toggle, and existing-note checks as a full scan. From version 1.3.0 it preserves existing transcripts rather than overwriting them. Videos missing from the selected language's public catalog are reported and left unchanged.
 
 ## Build and test
 
