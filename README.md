@@ -2,6 +2,14 @@
 
 An Obsidian plugin that downloads JW.ORG video subtitles and creates notes organized by category and year. Supports desktop and mobile, raw VTT, formatted transcripts, or both.
 
+## Find and remove duplicate subtitles
+
+Run **Find JW subtitle duplicates** from the command palette or **Find duplicates** in settings. The search reads only the configured subtitle root and its subfolders. It compares formatted transcripts and raw VTT, ignoring paragraph breaks, repeated spaces, case, punctuation, and cue timestamps. Near matches require similar titles (or the same video ID) and at least 98% text similarity by default; the settings slider allows 90–100%. Short generic text is treated conservatively. Different languages and audio-description variants remain separate. Older notes without a language property are assumed to use the selected language.
+
+A preview report is saved, and a review dialog lets you choose a keeper and select individual copies. Nothing is selected for removal automatically. **Review JW subtitle duplicates** reopens the results during the same plugin session. Similarity is a review aid: inspect near matches before removing them. Notes with extra annotations or custom properties require acknowledgement; their additions are not merged into the keeper.
+
+**Back up and trash selected copies** saves complete originals under `JW Duplicate Backups`, then moves only selected copies to Obsidian's vault `.trash`. It checks that both originals and keepers have not changed since the preview. A result report records removals and errors. Kept notes are not edited, and links to removed copies are not redirected. Restore a `.md.bak` backup by copying it to its original location and changing its extension back to `.md`. **Cancel JW subtitle sync** also cancels duplicate search or cleanup; already completed removals remain in trash with backups.
+
 ## Find missing subtitles
 
 1. Choose your subtitle **Language code** and **Root folder** in plugin settings (English is `E`).

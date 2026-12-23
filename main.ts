@@ -4,12 +4,13 @@ import { parseYaml } from 'obsidian';
 import { existingVideoId, scanCatalog, ScanSummary } from './catalog';
 import { Classification, discoverCatalog, categoryFolder, categoryProperties } from './taxonomy';
 import { ReorganizationManager } from './migration';
+import { DuplicateManager } from './duplicate-manager';
 
 type OutputMode = 'vtt' | 'plain' | 'both';
 type Category = 'broadcasting' | 'talks' | 'news-reports' | 'morning-worship' | 'other';
 
-interface Settings { rootFolder: string; language: string; requestDelayMs: number; outputMode: OutputMode; mobileOptimized: boolean; includeAudioDescriptions: boolean; }
-const DEFAULT_SETTINGS: Settings = { rootFolder: 'JW Subtitles', language: 'E', requestDelayMs: Platform.isMobile ? 1500 : 750, outputMode: 'both', mobileOptimized: true, includeAudioDescriptions: true };
+interface Settings { rootFolder: string; language: string; requestDelayMs: number; outputMode: OutputMode; mobileOptimized: boolean; includeAudioDescriptions: boolean; duplicateThreshold: number; }
+const DEFAULT_SETTINGS: Settings = { rootFolder: 'JW Subtitles', language: 'E', requestDelayMs: Platform.isMobile ? 1500 : 750, outputMode: 'both', mobileOptimized: true, includeAudioDescriptions: true, duplicateThreshold: 98 };
 interface MediaDetails { id: string; title: string; speaker?: string; year: number; category: Category; pageUrl: string; vtt: string; classification?: Classification; }
 interface SourceLink { url: string; title?: string; }
 interface DownloadEntry { id: string; title: string; path: string; language: string; timestamp: string; }
@@ -19,6 +20,7 @@ export default class JwSubtitlesPlugin extends Plugin {
   cancelling = false;
   private busy = false;
   private migration?: ReorganizationManager;
+  private duplicates?: DuplicateManager;
   private downloadLogWarnings: string[] = [];
   statusBarEl: HTMLElement | null = null;
 
@@ -31,6 +33,8 @@ export default class JwSubtitlesPlugin extends Plugin {
     this.addCommand({ id: 'recategorize', name: 'Preview JW subtitle reorganization', callback: () => this.runOperation(() => this.reorganizeExistingNotes()) });
     this.addCommand({ id: 'apply-reorganization', name: 'Apply previewed JW subtitle reorganization', callback: () => this.runOperation(() => this.applyReorganization()) });
     this.addSettingTab(new SettingsTab(this.app, this));
+    this.addCommand({ id: 'find-duplicates', name: 'Find JW subtitle duplicates', callback: () => this.startDuplicateSearch() });
+    this.addCommand({ id: 'review-duplicates', name: 'Review JW subtitle duplicates', callback: () => this.runOperation(async () => this.reviewDuplicates()) });
   }
 
   onunload() { this.cancelling = true; }
@@ -38,6 +42,26 @@ export default class JwSubtitlesPlugin extends Plugin {
   private async log(source: TFile, message: string) { let text = await this.app.vault.read(source); if (!text.includes('## Sync log')) text += '\n\n## Sync log\n'; text += `- ${new Date().toISOString()} ${message}\n`; await this.app.vault.modify(source, text); }
 
   startMissingScan() { return this.runOperation(() => this.scanMissing()); }
+
+  startDuplicateSearch() {
+    return this.runOperation(async () => {
+      this.duplicates ||= new DuplicateManager(this.app);
+      const result = await this.duplicates.find({ ...this.settings }, () => this.cancelling, message => this.updateStatus(message));
+      if (result && !this.cancelling) this.reviewDuplicates();
+    });
+  }
+
+  private reviewDuplicates() {
+    if (!this.duplicates) throw new Error('Run Find JW subtitle duplicates first.');
+    this.duplicates.review(async selections => {
+      let completed = false;
+      await this.runOperation(async () => {
+        await this.duplicates!.removeSelected({ ...this.settings }, selections, () => this.cancelling, message => this.updateStatus(message));
+        completed = true;
+      });
+      return completed;
+    });
+  }
 
   private async runOperation(action: () => Promise<void>) {
     if (this.busy) { new Notice('A JW subtitle operation is already running. Cancel it or wait for it to finish.'); return; }
@@ -258,6 +282,8 @@ class SettingsTab extends PluginSettingTab {
   private async save() { await this.plugin.saveData(this.plugin.settings); }
   display() {
     this.containerEl.empty();
+    new Setting(this.containerEl).setName('Find duplicate subtitles').setDesc('Compare transcripts only inside the subtitle root folder, ignoring paragraph spacing. Review and select copies before removal.').addButton(button => button.setButtonText('Find duplicates').onClick(() => { void this.plugin.startDuplicateSearch(); }));
+    new Setting(this.containerEl).setName('Duplicate similarity threshold').setDesc('Minimum text similarity for near matches with similar titles (default 98%). Lower values suggest more candidates.').addSlider(slider => slider.setLimits(90, 100, 1).setValue(this.plugin.settings.duplicateThreshold).setDynamicTooltip().onChange(async value => { this.plugin.settings.duplicateThreshold = value; await this.save(); }));
     new Setting(this.containerEl).setName('Find missing subtitles').setDesc('Scan all JW.ORG video categories in the selected language and download transcripts not already in your vault. The first scan may take a long time.').addButton(button => button.setButtonText('Scan JW.ORG').onClick(() => { void this.plugin.startMissingScan(); }));
     new Setting(this.containerEl).setName('Download audio descriptions').setDesc('Download audio-described versions into their own Audio Descriptions hierarchy. Turning this off leaves existing notes untouched.').addToggle(toggle => toggle.setValue(this.plugin.settings.includeAudioDescriptions).onChange(async value => { this.plugin.settings.includeAudioDescriptions = value; await this.save(); }));
     new Setting(this.containerEl).setName('Root folder').setDesc('Where to store downloaded transcripts').addText(text => text.setValue(this.plugin.settings.rootFolder).onChange(async value => { this.plugin.settings.rootFolder = value || DEFAULT_SETTINGS.rootFolder; await this.save(); }));

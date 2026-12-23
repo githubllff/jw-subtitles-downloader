@@ -93,7 +93,7 @@ function harness(request) {
   class Notice { constructor(message) { messages.push(message); } setMessage(message) { messages.push(message); } hide() {} }
   const api = {
     Plugin: class { addCommand(command) { commands.push(command); } addSettingTab() {} addStatusBarItem() { return { setText() {} }; } async loadData() { return {}; } },
-    PluginSettingTab: class {}, Notice, TFile: File, Platform: { isMobile: false },
+    PluginSettingTab: class {}, Modal: class {}, Notice, TFile: File, Platform: { isMobile: false },
     normalizePath: path => path.replaceAll('\\', '/').replace(/\/{2,}/g, '/'),
     parseYaml,
     requestUrl: async ({ url }) => { calls.push({ url, time: clock }); return request(url, plugin, calls); },
