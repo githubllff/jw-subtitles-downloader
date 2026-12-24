@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { parse as parseYaml } from 'yaml';
 const compiled = await build({ entryPoints: ['duplicates.ts'], bundle: true, format: 'esm', write: false });
-const { prepareDuplicateNote: prepare, findDuplicateGroups: find, hasUniqueAnnotations } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
+const { prepareDuplicateNote: prepare, findDuplicateGroups: find, hasUniqueAnnotations, defaultKeeper, safeRemovals, riskyRemovals, customDifferences, autoSelections } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
 const words = Array.from({length: 300}, (_, i) => `word${i}`).join(' ');
 const note = (path, text = words, meta = {}, extra = '') => prepare(path, `# A good example\n\n## Transcript\n${text}\n${extra}`, { title: 'A good example', ...meta }, 'E');
 test('matches spacing and punctuation differences and VTT versus plain text', async () => {
@@ -85,4 +85,46 @@ test('backup failure and cancellation preserve originals',async()=>{
   const other=harness();await scan(other);
   assert.equal((await other.manager.removeSelected(settings,selection,()=>true,()=>{})).cancelled,true);
   assert.equal(other.trashed.length,0);
+});
+
+test('auto-selection keeps the richest copy and removes clean duplicates without review', async () => {
+  const a = note('a.md');
+  const b = note('b.md');
+  const c = note('c.md', words, {}, '\n## Personal notes\nRemember this');
+  const result = await find([a, b, c]);
+  assert.equal(result.groups.length, 1);
+  const group = result.groups[0];
+  assert.equal(defaultKeeper(group), c.path);
+  assert.deepEqual(safeRemovals(group, c.path).sort(), [a.path, b.path].sort());
+  assert.deepEqual(riskyRemovals(group, c.path), []);
+  const selections = autoSelections(result.groups);
+  assert.equal(selections.length, 2);
+  assert.ok(selections.every(s => s.keep === c.path && !s.annotationsReviewed));
+});
+
+test('a clean copy beside an annotated keeper is safe to remove without review', async () => {
+  const a = note('a.md');
+  const b = note('b.md', words, {}, '\n## Personal notes\nRemember this');
+  const result = await find([a, b]);
+  const group = result.groups[0];
+  assert.equal(defaultKeeper(group), b.path);
+  assert.deepEqual(safeRemovals(group, b.path), [a.path]);
+  assert.deepEqual(riskyRemovals(group, b.path), []);
+});
+
+test('a copy with content the keeper lacks needs review instead of auto-removal', async () => {
+  const a = note('a.md');
+  const b = note('b.md', words, {}, '\n## Personal notes\nRemember this');
+  const result = await find([a, b]);
+  const group = result.groups[0];
+  assert.deepEqual(safeRemovals(group, a.path), []);
+  assert.deepEqual(riskyRemovals(group, a.path), [b.path]);
+});
+
+test('customDifferences reports properties only in one copy', async () => {
+  const a = note('a.md');
+  const b = note('b.md', words, { tags: ['personal'], author: 'me' });
+  const diffs = customDifferences(b, a);
+  assert.deepEqual(Object.keys(diffs).sort(), ['author', 'tags']);
+  assert.deepEqual(diffs.tags, { remove: ['personal'], keep: undefined });
 });

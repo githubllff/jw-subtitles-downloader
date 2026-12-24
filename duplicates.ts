@@ -61,8 +61,11 @@ function stable(value: unknown): string {
 }
 
 export function hasUniqueAnnotations(remove: DuplicateNote, keep: DuplicateNote): boolean {
-  return (!!remove.extras && normalizeDuplicateText(remove.extras) !== normalizeDuplicateText(keep.extras)) ||
-    Object.entries(remove.custom).some(([key, value]) => stable(value) !== stable(keep.custom[key]));
+  const removeExtras = normalizeDuplicateText(remove.extras);
+  const keepExtras = normalizeDuplicateText(keep.extras);
+  // Directional: only flag when removing this copy would discard content the keeper lacks.
+  if (removeExtras && removeExtras !== keepExtras && !keepExtras.includes(removeExtras)) return true;
+  return Object.entries(remove.custom).some(([key, value]) => stable(value) !== stable(keep.custom[key]));
 }
 
 function titleTokens(note: DuplicateNote): Set<string> { return new Set(normalizeDuplicateText(note.title).split(' ').filter(Boolean)); }
@@ -137,6 +140,43 @@ export async function findDuplicateGroups(notes: DuplicateNote[], threshold = 98
 
 export function directMatch(group: DuplicateGroup, left: string, right: string): DuplicateMatch | undefined {
   return group.matches.find(match => (match.left === left && match.right === right) || (match.left === right && match.right === left));
+}
+
+export interface DuplicateSelection { keep: string; remove: string; annotationsReviewed: boolean; }
+
+export function defaultKeeper(group: DuplicateGroup): string {
+  return group.notes[0].path;
+}
+
+export function safeRemovals(group: DuplicateGroup, keeperPath: string): string[] {
+  const keeper = group.notes.find(note => note.path === keeperPath);
+  if (!keeper) return [];
+  return group.notes
+    .filter(note => note.path !== keeperPath && directMatch(group, keeperPath, note.path) && !hasUniqueAnnotations(note, keeper))
+    .map(note => note.path);
+}
+
+export function riskyRemovals(group: DuplicateGroup, keeperPath: string): string[] {
+  const keeper = group.notes.find(note => note.path === keeperPath);
+  if (!keeper) return [];
+  return group.notes
+    .filter(note => note.path !== keeperPath && directMatch(group, keeperPath, note.path) && hasUniqueAnnotations(note, keeper))
+    .map(note => note.path);
+}
+
+export function customDifferences(remove: DuplicateNote, keep: DuplicateNote): Record<string, { remove: unknown; keep: unknown }> {
+  const result: Record<string, { remove: unknown; keep: unknown }> = {};
+  for (const [key, value] of Object.entries(remove.custom)) {
+    if (stable(value) !== stable(keep.custom[key])) result[key] = { remove: value, keep: keep.custom[key] };
+  }
+  return result;
+}
+
+export function autoSelections(groups: DuplicateGroup[]): DuplicateSelection[] {
+  return groups.flatMap(group => {
+    const keeper = defaultKeeper(group);
+    return safeRemovals(group, keeper).map(remove => ({ keep: keeper, remove, annotationsReviewed: false }));
+  });
 }
 
 export function duplicatePreview(groups: DuplicateGroup[], scanned: number): string {

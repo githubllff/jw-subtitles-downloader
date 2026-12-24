@@ -1,8 +1,7 @@
-import { App, Modal, Notice, Setting, TFile, normalizePath, parseYaml } from 'obsidian';
-import { DuplicateGroup, DuplicateNote, directMatch, duplicatePreview, findDuplicateGroups, hasUniqueAnnotations, prepareDuplicateNote } from './duplicates';
+import { App, ButtonComponent, Modal, Notice, Setting, TFile, normalizePath, parseYaml } from 'obsidian';
+import { DuplicateGroup, DuplicateNote, DuplicateSelection, customDifferences, defaultKeeper, directMatch, duplicatePreview, findDuplicateGroups, hasUniqueAnnotations, prepareDuplicateNote, riskyRemovals, safeRemovals } from './duplicates';
 
 interface DuplicateSettings { rootFolder: string; language: string; duplicateThreshold?: number; }
-export interface DuplicateSelection { keep: string; remove: string; annotationsReviewed: boolean; }
 interface DuplicatePlan { root: string; groups: DuplicateGroup[]; }
 
 export class DuplicateManager {
@@ -127,50 +126,141 @@ export class DuplicateManager {
   }
 }
 
+class RiskyReviewModal extends Modal {
+  constructor(app: App, private note: DuplicateNote, private keeper: DuplicateNote, private onConfirm: () => void) {
+    super(app);
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h2', { text: 'Review duplicate copy' });
+    contentEl.createEl('p', { text: 'This copy has notes or custom properties that differ from the keeper. Nothing is removed until you confirm here.' });
+    contentEl.createEl('p', { text: `Copy: ${this.note.path}` });
+    contentEl.createEl('p', { text: `Keeper: ${this.keeper.path}` });
+    const extras = this.note.extras.trim();
+    if (extras) {
+      contentEl.createEl('h3', { text: 'Extra notes / content' });
+      contentEl.createEl('pre', { text: extras.length > 6000 ? extras.slice(0, 6000) + '\n…' : extras });
+    }
+    const diffs = customDifferences(this.note, this.keeper);
+    const keys = Object.keys(diffs);
+    if (keys.length) {
+      contentEl.createEl('h3', { text: 'Custom properties that differ' });
+      for (const key of keys) {
+        const row = contentEl.createDiv();
+        row.createEl('strong', { text: key });
+        row.createEl('div', { text: `This copy: ${JSON.stringify(diffs[key].remove)}` });
+        row.createEl('div', { text: `Keeper: ${JSON.stringify(diffs[key].keep)}` });
+      }
+    }
+    if (!extras && keys.length === 0) contentEl.createEl('p', { text: 'No differences were detected.' });
+    new Setting(contentEl).addButton(button => button.setButtonText('Include in removal').setWarning().onClick(() => { this.close(); this.onConfirm(); }))
+      .addButton(button => button.setButtonText('Cancel').onClick(() => this.close()));
+  }
+}
+
 class DuplicateReviewModal extends Modal {
   private keepers = new Map<number, string>();
-  private selected = new Set<string>();
   private acknowledged = new Set<string>();
   private page = 0;
+  private readonly perPage = 10;
+
   constructor(app: App, private groups: DuplicateGroup[], private apply: (selections: DuplicateSelection[]) => Promise<boolean>) {
     super(app);
-    groups.forEach((group, index) => this.keepers.set(index, group.notes[0].path));
+    groups.forEach((group, index) => this.keepers.set(index, defaultKeeper(group)));
   }
+
   onOpen() { this.render(); }
   onClose() { this.contentEl.empty(); }
-  private selections(): DuplicateSelection[] {
-    return this.groups.flatMap((group, index) => group.notes.filter(note => this.selected.has(note.path)).map(note => ({ keep: this.keepers.get(index)!, remove: note.path, annotationsReviewed: this.acknowledged.has(note.path) })));
+
+  private groupState(index: number) {
+    const group = this.groups[index], keeper = this.keepers.get(index)!;
+    const keeperNote = group.notes.find(note => note.path === keeper)!;
+    const safe = safeRemovals(group, keeper);
+    const risky = riskyRemovals(group, keeper);
+    const reviewed = risky.filter(path => this.acknowledged.has(path));
+    return { group, keeper, keeperNote, safe, risky, reviewed, selected: [...safe, ...reviewed] };
   }
+
+  private selections(): DuplicateSelection[] {
+    return this.groups.flatMap((group, index) => this.groupState(index).selected.map(remove => ({
+      keep: this.keepers.get(index)!,
+      remove,
+      annotationsReviewed: this.acknowledged.has(remove),
+    })));
+  }
+
   private render() {
     this.contentEl.empty();
+    let safeTotal = 0, riskyTotal = 0;
+    for (let index = 0; index < this.groups.length; index++) {
+      const state = this.groupState(index);
+      safeTotal += state.safe.length;
+      riskyTotal += state.risky.length;
+    }
+    const totalSelected = this.selections().length;
+
     this.contentEl.createEl('h2', { text: 'Review subtitle duplicates' });
-    this.contentEl.createEl('p', { text: 'Choose a keeper, then select copies to remove. Nothing is preselected. Extra notes and custom properties are not merged. Backups are saved before copies move to the vault trash. Links to removed copies are not redirected.' });
-    const start = this.page * 10, end = Math.min(start + 10, this.groups.length);
-    this.contentEl.createEl('p', { text: `Groups ${start + 1}–${end} of ${this.groups.length}. Selected for removal: ${this.selected.size}.` });
+    this.contentEl.createEl('p', { text: `Copies without unique notes are pre-selected: ${safeTotal} safe duplicate${safeTotal === 1 ? '' : 's'} in ${this.groups.length} group${this.groups.length === 1 ? '' : 's'}. ${riskyTotal} more need a look because they contain extra notes or custom properties. Nothing is removed until you press the button at the bottom.` });
+    this.contentEl.createEl('p', { text: 'The keeper is chosen for you (most complete copy first); change it with the dropdown if you prefer another. Safe copies are removed together in one backup-and-trash step. Reviewed risky copies are included only after you confirm their extras.' });
+
+    const start = this.page * this.perPage, end = Math.min(start + this.perPage, this.groups.length);
+    this.contentEl.createEl('p', { text: `Groups ${start + 1}–${end} of ${this.groups.length}. Selected for removal: ${totalSelected}.` });
+
     for (let index = start; index < end; index++) {
-      const group = this.groups[index], keeper = group.notes.find(note => note.path === this.keepers.get(index))!;
-      this.contentEl.createEl('h3', { text: `Group ${index + 1}: ${keeper.title}` });
+      const state = this.groupState(index);
+      this.contentEl.createEl('h3', { text: `Group ${index + 1}: ${state.keeperNote.title}` });
+      this.contentEl.createEl('p', { text: `${state.group.notes.length} copies · ${state.safe.length} safe · ${state.risky.length} need review.` });
+
       new Setting(this.contentEl).setName('Keep this note').addDropdown(dropdown => {
-        for (const note of group.notes) dropdown.addOption(note.path, note.path);
-        dropdown.setValue(keeper.path).onChange(path => {
+        for (const note of state.group.notes) dropdown.addOption(note.path, note.path);
+        dropdown.setValue(state.keeper).onChange(path => {
           this.keepers.set(index, path);
-          group.notes.forEach(note => { this.selected.delete(note.path); this.acknowledged.delete(note.path); });
+          // Reviews were against the previous keeper; forget them so nothing risky is removed unexamined.
+          for (const note of state.group.notes) this.acknowledged.delete(note.path);
           this.render();
         });
       });
-      for (const note of group.notes) {
-        const isKeeper = note.path === keeper.path, match = directMatch(group, keeper.path, note.path);
-        const unique = !isKeeper && hasUniqueAnnotations(note, keeper);
-        new Setting(this.contentEl).setName(note.path).setDesc(isKeeper ? 'Keeper — this file stays unchanged.' : match ? `${match.exact ? 'Identical normalized transcript' : (match.score * 100).toFixed(1) + '% text similarity'}; ${note.wordCount} words.${unique ? ' Has extra notes or custom properties that differ from the keeper.' : ''}` : 'Does not directly match this keeper; cannot remove with this choice.')
-          .addButton(button => button.setButtonText('Open').onClick(() => { void this.app.workspace.openLinkText(note.path, '', true); }))
-          .addToggle(toggle => toggle.setValue(this.selected.has(note.path)).setDisabled(isKeeper || !match || (unique && !this.acknowledged.has(note.path))).onChange(value => { if (value) this.selected.add(note.path); else this.selected.delete(note.path); this.render(); }));
-        if (unique && match) new Setting(this.contentEl).setName('I reviewed the extra notes and properties in this copy').setDesc('Copy anything you want to keep before deleting. Editing a note requires a new duplicate search.').addToggle(toggle => toggle.setValue(this.acknowledged.has(note.path)).onChange(value => { if (value) this.acknowledged.add(note.path); else { this.acknowledged.delete(note.path); this.selected.delete(note.path); } this.render(); }));
+
+      for (const note of state.group.notes) {
+        const isKeeper = note.path === state.keeper;
+        const match = isKeeper ? undefined : directMatch(state.group, state.keeper, note.path);
+        const safe = !isKeeper && !!match && !hasUniqueAnnotations(note, state.keeperNote);
+        const risky = !isKeeper && !!match && hasUniqueAnnotations(note, state.keeperNote);
+        const reviewed = risky && this.acknowledged.has(note.path);
+        const setting = new Setting(this.contentEl).setName(note.path);
+        const open = (button: ButtonComponent) => button.setButtonText('Open').onClick(() => { void this.app.workspace.openLinkText(note.path, '', true); });
+
+        if (isKeeper) {
+          setting.setDesc(`Keeper — this file stays unchanged. ${note.wordCount} words.`).addButton(open);
+        } else if (safe) {
+          const text = match!.exact ? 'Identical normalized transcript' : (match!.score * 100).toFixed(1) + '% text similarity';
+          setting.setDesc(`${text}; ${note.wordCount} words; no unique notes or properties. Pre-selected for removal.`).addButton(open);
+        } else if (risky) {
+          setting.setDesc(reviewed
+            ? `Reviewed extras; ${note.wordCount} words. Tick to include in removal, untick to keep.`
+            : `Has extra notes or custom properties that differ from the keeper; ${note.wordCount} words. Review before including.`);
+          setting.addButton(open);
+          setting.addButton(button => button.setButtonText(reviewed ? 'Review again' : 'Review extras').onClick(() => {
+            new RiskyReviewModal(this.app, note, state.keeperNote, () => { this.acknowledged.add(note.path); this.render(); }).open();
+          }));
+          if (reviewed) {
+            setting.addToggle(toggle => toggle.setValue(true).onChange(value => {
+              if (value) this.acknowledged.add(note.path); else this.acknowledged.delete(note.path);
+              this.render();
+            }));
+          }
+        } else {
+          setting.setDesc('Does not directly match this keeper, so it is not removed with this group.').addButton(open);
+        }
       }
     }
+
     new Setting(this.contentEl).addButton(button => button.setButtonText('Previous groups').setDisabled(this.page === 0).onClick(() => { this.page--; this.render(); }))
       .addButton(button => button.setButtonText('Next groups').setDisabled(end >= this.groups.length).onClick(() => { this.page++; this.render(); }));
-    new Setting(this.contentEl).setName(`Move ${this.selected.size} selected copies to vault trash`).setDesc('Only the selected copies will be removed. Backups are kept in JW Duplicate Backups.')
-      .addButton(button => button.setButtonText('Back up and trash selected copies').setWarning().setDisabled(!this.selected.size).onClick(async () => {
+
+    new Setting(this.contentEl).setName(`Move ${totalSelected} selected copies to vault trash`)
+      .setDesc(`Backups go to JW Duplicate Backups and a report is written. ${safeTotal} safe copy${safeTotal === 1 ? '' : 's'} plus ${totalSelected - safeTotal} reviewed risky copy${totalSelected - safeTotal === 1 ? '' : 's'} will be trashed. Kept notes are not edited; links are not redirected.`)
+      .addButton(button => button.setButtonText(`Back up and trash ${totalSelected} selected copy${totalSelected === 1 ? '' : 's'}`).setWarning().setDisabled(totalSelected === 0).onClick(async () => {
         button.setDisabled(true);
         const success = await this.apply(this.selections());
         if (success) this.close(); else button.setDisabled(false);
